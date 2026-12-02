@@ -1,0 +1,1172 @@
+% ============================================================================
+% Plugging a Game into MuZero: Lessons from Hnefatafl
+% Scientific Computing lecture, 3 December 2026
+%
+% Theme: zibtalk, the template of the other talks. beamerthemezibtalk.sty and
+% logos/ sit next to this file, copied unchanged from TALK-hues.
+% Compile with pdflatex (latexmk -pdf main), two runs.
+%
+% Numbers on the slides and where they come from:
+%   * paper compute: Schrittwieser et al. 2020 (Methods),
+%     Silver et al. 2017 (arXiv:1712.01815, the AlphaZero preprint)
+%   * Gomoku config and search loop: muzero-general, last commit of 2022
+%   * random-vs-random bars: read off the plot in the original Hnefatafl talk
+%     (approximate, replace with the exact values if you have them)
+%   * 116 opening moves: counted for the 11x11 start position
+%   * example game ("A game in ten moves"): every move checked by a script
+%     against the rules of the rules slide (legal rook moves, both captures,
+%     king on the corner)
+%   * hardware of the MuZero run: four V100 GPUs
+%   * match results (MCTS, alpha-beta): read off the plots in the original
+%     talk (Hnefatafl.pdf, slides 29, 35, 36). Ten games per pairing, so the
+%     win counts are exact; the average numbers of moves are approximate.
+%   * evaluations, network sizes, magic bitboards: original talk, slides 18-24
+%     and 39-44
+% ============================================================================
+\documentclass[aspectratio=169,11pt]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+
+\usetheme{zibtalk}
+
+% The theme carries the ZIB, TU and HU logos. This talk has no HU affiliation,
+% so only ZIB and TU are shown; delete these lines to get all three logos back.
+\makeatletter
+\renewcommand{\zt@logos}[2]{%
+  \includegraphics[height=#1]{\logodir/zib}\hspace{#2}%
+  \includegraphics[height=#1]{\logodir/tu}}
+\makeatother
+
+% ---------------------------------------------------------------------------
+% Colours used in the drawings
+% ---------------------------------------------------------------------------
+% zibblue, alertred and ztgray come from the theme.
+\definecolor{mzInk}{HTML}{1F2933}
+\definecolor{mzRail}{HTML}{E5E7EB}
+\definecolor{mzPiece}{HTML}{374151}
+\colorlet{mzMuted}{ztgray}
+\colorlet{mzWarn}{alertred}
+\colorlet{mzTint}{zibblue!7}
+
+% ---------------------------------------------------------------------------
+% Small helpers
+% ---------------------------------------------------------------------------
+% \stattile[colour]{big number}{label}
+\newcommand{\stattile}[3][zibblue]{%
+  \begin{minipage}[t]{\linewidth}\centering
+    {\fontsize{24}{26}\selectfont\bfseries\color{#1}#2\par}
+    \vspace{.35em}
+    {\footnotesize\color{mzMuted}#3\par}
+  \end{minipage}%
+}
+\newcommand{\muted}[1]{{\color{mzMuted}#1}}
+\newcommand{\warn}[1]{{\color{mzWarn}\bfseries #1}}
+% \tick: the mark of a checklist item
+\newcommand{\tick}{{\color{zibblue}\checkmark}}
+% \kicker{label}: small lead-in line above a part of a slide
+\newcommand{\kicker}[1]{{\small\bfseries\color{zibblue}#1}}
+% \badge{text}: small rounded tag
+\newcommand{\badge}[1]{%
+  \tikz[baseline=(b.base)]\node[rounded corners=2pt,draw=zibblue!55,fill=mzTint,
+    line width=.5pt,inner xsep=.5em,inner ysep=.28em,font=\footnotesize] (b) {#1};}
+% \talkquote{sentence}{who}: a quoted sentence with its source
+\newcommand{\talkquote}[2]{%
+  \par\noindent{\color{zibblue}\rule[-.4em]{2.5pt}{1.45em}}\hspace{.7em}%
+  {\itshape ``#1''}\hfill{\small\color{mzMuted}--- #2}\par}
+% \closingband{sentence}: the blue band of the title page, for the closing frame
+\makeatletter
+\newcommand{\closingband}[1]{\vfill\zt@band{\centering\LARGE\bfseries #1}\vfill}
+\makeatother
+
+% Footnotes: small and grey, like the other notes on the slides
+\setbeamerfont{footnote}{size=\tiny}
+\setbeamercolor{footnote}{fg=mzMuted}
+\setbeamercolor{footnote mark}{fg=mzMuted}
+
+\setbeamertemplate{bibliography item}{\scriptsize$\triangleright$}
+\setbeamercolor{bibliography item}{fg=zibblue}
+\setbeamercolor{bibliography entry author}{fg=black}
+\setbeamercolor{bibliography entry title}{fg=zibblue}
+\setbeamercolor{bibliography entry location}{fg=ztgray}
+\setbeamercolor{bibliography entry note}{fg=ztgray}
+
+\tikzset{
+  >={Stealth[length=5pt,width=4pt]},
+  mzbox/.style={draw=zibblue!55,fill=mzTint,rounded corners=3pt,line width=.6pt,
+                inner xsep=.7em,inner ysep=.55em,align=center,font=\small},
+  mzstate/.style={circle,draw=zibblue,fill=white,line width=.8pt,minimum size=2.4em,
+                  inner sep=0pt,font=\small},
+  mzarrow/.style={->,line width=.7pt,draw=mzInk},
+  mzlabel/.style={font=\scriptsize,text=mzMuted},
+}
+
+% The 11x11 start position.
+\newcommand{\hnefboard}[1][0.45]{%
+  \begin{tikzpicture}[x=#1cm,y=#1cm]
+    \fill[mzPiece!70] (-0.22,-0.22) rectangle (11.22,11.22);
+    \fill[white] (0,0) rectangle (11,11);
+    \foreach \x/\y in {0/0,0/10,10/0,10/10,5/5} {
+      \fill[zibblue!16] (\x,\y) rectangle ++(1,1);
+      \draw[zibblue!55,line width=.35pt] (\x,\y) -- ++(1,1) (\x,\y+1) -- ++(1,-1);
+    }
+    \foreach \i in {0,...,11} {
+      \draw[mzPiece!45,line width=.3pt] (\i,0) -- (\i,11);
+      \draw[mzPiece!45,line width=.3pt] (0,\i) -- (11,\i);
+    }
+    % attackers
+    \foreach \x/\y in {3/0,4/0,5/0,6/0,7/0,5/1,
+                       3/10,4/10,5/10,6/10,7/10,5/9,
+                       0/3,0/4,0/5,0/6,0/7,1/5,
+                       10/3,10/4,10/5,10/6,10/7,9/5} {
+      \fill[mzPiece] ({\x+.5},{\y+.5}) circle (.36);
+    }
+    % defenders
+    \foreach \x/\y in {3/5,4/5,6/5,7/5,4/4,5/4,6/4,4/6,5/6,6/6,5/3,5/7} {
+      \filldraw[fill=white,draw=mzPiece,line width=.55pt] ({\x+.5},{\y+.5}) circle (.34);
+    }
+    % king
+    \filldraw[fill=zibblue,draw=zibblue!60!black,line width=.5pt] (5.5,5.5) circle (.38);
+  \end{tikzpicture}%
+}
+
+% \posboard[cell size]{attackers}{defenders}{king x}{king y}{under the pieces}{over the pieces}
+% Any position on the board. Squares are x/y with x, y from 0 to 10 and y
+% counted from the bottom, as in \hnefboard; square (x,y) has its centre at
+% (x+.5,y+.5). The last two arguments take TikZ code for marks and arrows.
+\newlength{\pbunit}
+\newcommand{\posboard}[7][0.3]{%
+  \setlength{\pbunit}{#1cm}%
+  \begin{tikzpicture}[x=\pbunit,y=\pbunit]
+    \fill[mzPiece!70] (-0.22,-0.22) rectangle (11.22,11.22);
+    \fill[white] (0,0) rectangle (11,11);
+    \foreach \x/\y in {0/0,0/10,10/0,10/10,5/5} {
+      \fill[zibblue!16] (\x,\y) rectangle ++(1,1);
+      \draw[zibblue!55,line width=.3pt] (\x,\y) -- ++(1,1) (\x,\y+1) -- ++(1,-1);
+    }
+    #6
+    \foreach \i in {0,...,11} {
+      \draw[mzPiece!45,line width=.25pt] (\i,0) -- (\i,11);
+      \draw[mzPiece!45,line width=.25pt] (0,\i) -- (11,\i);
+    }
+    \foreach \x/\y in {#2} {
+      \fill[mzPiece] ({\x+.5},{\y+.5}) circle (.36);
+    }
+    \foreach \x/\y in {#3} {
+      \filldraw[fill=white,draw=mzPiece,line width=.45pt] ({\x+.5},{\y+.5}) circle (.34);
+    }
+    \filldraw[fill=zibblue,draw=zibblue!60!black,line width=.45pt] ({#4+.5},{#5+.5}) circle (.38);
+    #7
+  \end{tikzpicture}%
+}
+% Marks for \posboard: the square a piece came from, and a captured piece.
+\newcommand{\pbfrom}[3][mzPiece!75]{%
+  \draw[#1,line width=.45pt,dash pattern=on 1.1pt off .9pt] ({#2+.5},{#3+.5}) circle (.33);}
+\newcommand{\pbcross}[2]{%
+  \draw[alertred,line width=1.1pt,line cap=round]
+    ({#1+.2},{#2+.2}) -- ({#1+.8},{#2+.8}) ({#1+.2},{#2+.8}) -- ({#1+.8},{#2+.2});}
+\newcommand{\pbcapA}[2]{\fill[mzPiece!32] ({#1+.5},{#2+.5}) circle (.36);\pbcross{#1}{#2}}
+\newcommand{\pbcapD}[2]{%
+  \filldraw[fill=white,draw=mzPiece!45,line width=.45pt] ({#1+.5},{#2+.5}) circle (.34);\pbcross{#1}{#2}}
+% \gamecap{move numbers}{what happens}: the caption under a board
+\newcommand{\gamecap}[2]{\par\vspace{.45em}{\footnotesize\raggedright\textbf{\color{zibblue}#1}\enspace #2\par}}
+\tikzset{
+  % a move of the attacker (dark) or of the defender (blue), ending at a piece
+  mvA/.style={-{Stealth[length=3.6pt,width=3.4pt]},line width=1pt,draw=mzInk,text=mzInk,
+              shorten >=.44\pbunit},
+  mvD/.style={-{Stealth[length=3.6pt,width=3.4pt]},line width=1pt,draw=zibblue,text=zibblue,
+              shorten >=.44\pbunit},
+  mvn/.style={font=\fontsize{6}{6}\selectfont\bfseries,inner sep=1.2pt},
+}
+
+% \tttboard[frame options]{at}{cells with X}{cells with O}
+% A tic-tac-toe position as a node of a tree. Cells are numbered 1 to 9, row by
+% row from the top left.
+\newcommand{\tttboard}[4][draw=mzPiece!70,line width=.5pt,fill=white]{%
+  \begin{scope}[shift={(#2)},x=1cm,y=1cm]
+    \path[#1] (-.23,-.23) rectangle (.23,.23);
+    \draw[mzPiece!45,line width=.25pt]
+      (-.0767,-.23) -- (-.0767,.23) (.0767,-.23) -- (.0767,.23)
+      (-.23,-.0767) -- (.23,-.0767) (-.23,.0767) -- (.23,.0767);
+    \foreach \k in {#3} {
+      \pgfmathsetmacro{\cx}{(mod(\k-1,3)-1)*.1533}
+      \pgfmathsetmacro{\cy}{(1-floor((\k-1)/3))*.1533}
+      \draw[mzInk,line width=.55pt,line cap=round]
+        ({\cx-.043},{\cy-.043}) -- ({\cx+.043},{\cy+.043}) ({\cx-.043},{\cy+.043}) -- ({\cx+.043},{\cy-.043});
+    }
+    \foreach \k in {#4} {
+      \pgfmathsetmacro{\cx}{(mod(\k-1,3)-1)*.1533}
+      \pgfmathsetmacro{\cy}{(1-floor((\k-1)/3))*.1533}
+      \draw[mzInk,line width=.55pt] (\cx,\cy) circle (.047);
+    }
+  \end{scope}%
+}
+% \mctsstage{n}: a small game tree of tic-tac-toe with step n of Monte Carlo
+% tree search marked (1 selection, 2 expansion, 3 rollout, 4 backpropagation).
+% Nodes are positions, edges are moves, the root is the current position with
+% X to move. Every child is its parent plus one mark; the rollout ends in a
+% win for X on the diagonal 3-5-7. Step 3 is often called "simulation"; the
+% slides keep that word for one whole pass through the four steps, as the
+% AlphaZero and MuZero papers do.
+\newcommand{\mctsstage}[1]{%
+  \begin{tikzpicture}[x=1cm,y=.86cm,
+      te/.style={draw=mzPiece!55,line width=.5pt},
+      he/.style={draw=zibblue,line width=1.4pt},
+      up/.style={he,-{Stealth[length=4.5pt,width=4.5pt]},shorten >=.29cm,shorten <=.27cm},
+      tthl/.style={draw=zibblue,line width=1pt,fill=mzTint}]
+    \path[use as bounding box] (-1.55,.42) rectangle (1.55,-3.92);
+    \coordinate (r) at (.15,0);
+    \coordinate (a) at (-.94,-.85);  \coordinate (b) at (.3125,-.85); \coordinate (c) at (1.25,-.85);
+    \coordinate (a1) at (-1.25,-1.7); \coordinate (a2) at (-.625,-1.7);
+    \coordinate (b1) at (0,-1.7);     \coordinate (b2) at (.625,-1.7);
+    \coordinate (c1) at (1.25,-1.7);
+    \coordinate (n) at (.625,-2.55);  \coordinate (t) at (.625,-3.62);
+    \foreach \u/\v in {r/a,r/b,r/c,a/a1,a/a2,b/b1,b/b2,c/c1} { \draw[te] (\u) -- (\v); }
+    \ifcase#1\or
+      \draw[he] (r) -- (b) -- (b2);
+    \or
+      \draw[he] (b2) -- (n);
+    \or
+      \draw[te] (b2) -- (n);
+      \draw[zibblue,line width=.9pt,dash pattern=on 2pt off 1.4pt]
+        (n) -- (.475,-2.93) -- (.775,-3.06) -- (.475,-3.19) -- (t);
+    \or
+      \draw[up] (n) -- (b2);
+      \draw[up] (b2) -- (b);
+      \draw[up] (b) -- (r);
+    \fi
+    % the positions: X cells, O cells
+    \tttboard{r}{5}{1}
+    \tttboard{a}{5,3}{1}    \tttboard{b}{5,6}{1}    \tttboard{c}{5,8}{1}
+    \tttboard{a1}{5,3}{1,7} \tttboard{a2}{5,3}{1,2}
+    \tttboard{b1}{5,6}{1,9} \tttboard{b2}{5,6}{1,4}
+    \tttboard{c1}{5,8}{1,2}
+    \ifcase#1\or
+      \tttboard[tthl]{r}{5}{1} \tttboard[tthl]{b}{5,6}{1} \tttboard[tthl]{b2}{5,6}{1,4}
+      \node[mzlabel,anchor=west,align=left] at (.43,.05) {current\\position};
+      \node[mzlabel,anchor=east] at (-.5,-.32) {move};
+    \or
+      \tttboard[tthl]{n}{5,6,7}{1,4}
+    \or
+      \tttboard{n}{5,6,7}{1,4}
+      \tttboard[tthl]{t}{5,6,7,3}{1,4,2}
+      \draw[alertred,line width=.9pt,line cap=round] ([shift={(.19cm,.19cm)}]t) -- ([shift={(-.19cm,-.19cm)}]t);
+      \node[mzlabel,anchor=west] at ([xshift=.3cm]t) {X wins};
+    \or
+      \tttboard[tthl]{r}{5}{1} \tttboard[tthl]{b}{5,6}{1} \tttboard[tthl]{b2}{5,6}{1,4}
+      \tttboard[tthl]{n}{5,6,7}{1,4}
+      \node[mzlabel,anchor=west] at ([xshift=.3cm]n) {X wins};
+    \fi
+  \end{tikzpicture}%
+}
+% \stepcap{number and name}{what happens}: the caption under a step
+\newcommand{\stepcap}[2]{\par\vspace{.2em}{\small\bfseries\color{zibblue}#1\par}\vspace{.15em}%
+  \parbox[t]{.86\linewidth}{\centering\footnotesize #2}\par}
+
+% ---------------------------------------------------------------------------
+% Talk metadata (short title / author appear in the footer)
+% ---------------------------------------------------------------------------
+\title[Plugging a Game into MuZero]{Plugging a Game into MuZero}
+\subtitle{Lessons from Hnefatafl}
+\author[Maximilian Schicker]{Maximilian Schicker\affil{1,2}}
+\email{schicker@zib.de}
+\institute{\affil{1}\,Zuse Institute Berlin, Applied Optimization \quad
+  \affil{2}\,Technische Universit\"at Berlin}
+\date{Scientific Computing, 3 December 2026}
+
+\begin{document}
+
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+\begin{frame}{Hnefatafl in one slide}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.40\textwidth}
+      \centering
+      \hnefboard
+    \end{column}
+    \begin{column}{.56\textwidth}
+      \begin{itemize}
+        \item An old Nordic board game on an $11 \times 11$ board.
+        \item The two sides are not equal.
+        \begin{itemize}
+          \item 24 attackers want to enclose the king on all four sides.
+          \item 12 defenders help the king to reach a corner.
+        \end{itemize}
+        \item Every piece moves like a rook.
+        \item A piece is captured between two enemies.
+              The throne and the corners count as enemies.
+        \item The attacker has \alert{116 legal opening moves}.
+              \muted{Chess has 20.}
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{A game in ten moves}
+  % The four boards appear one after the other.
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.2425\textwidth}
+      \centering
+      \posboard{0/3,0/4,0/5,0/6,1/5,3/0,3/10,4/0,4/7,4/10,5/0,5/1,5/9,5/10,6/0,6/10,7/0,7/10,9/5,10/3,10/4,10/5,10/6,10/7}%
+               {3/5,4/4,4/5,4/6,5/3,5/4,5/6,5/7,6/4,6/5,6/8,7/5}{5}{5}{}{%
+        \pbfrom{0}{7}
+        \draw[mvA] (0.5,7.5) -- node[mvn,above]{1} (4.5,7.5);
+        \pbfrom[zibblue!80]{6}{6}
+        \draw[mvD] (6.5,6.5) -- node[mvn,right,pos=.55]{2} (6.5,8.5);
+      }
+      \gamecap{1--2}{An attacker and a defender move. Every piece moves like a rook.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<2->
+      \posboard{0/3,0/4,0/5,0/6,1/5,3/0,3/10,4/0,4/7,4/10,5/0,5/1,5/9,5/10,6/0,6/7,6/10,7/0,7/10,9/5,10/3,10/4,10/5,10/6}%
+               {3/5,4/4,4/5,4/6,5/3,5/4,5/6,6/4,6/5,6/8,7/5}{5}{5}{%
+        \fill[alertred!16] (4,7) rectangle (7,8);
+      }{%
+        \pbcapD{5}{7}
+        \pbfrom{10}{7}
+        \draw[mvA] (10.5,7.5) -- node[mvn,above]{3} (6.5,7.5);
+      }
+      \gamecap{3}{A second attacker arrives. The defender in between is captured.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<3->
+      \posboard{0/3,0/4,0/5,0/6,1/5,3/0,3/10,4/0,4/7,4/10,5/0,5/1,5/9,5/10,6/0,6/10,7/0,7/10,9/5,10/3,10/4,10/5,10/6}%
+               {3/5,4/4,4/5,4/6,5/3,5/4,6/4,6/5,6/6,6/8,7/5}{5}{5}{%
+        \fill[alertred!16] (6,6) rectangle (7,9);
+      }{%
+        \pbcapA{6}{7}
+        \pbfrom[zibblue!80]{5}{6}
+        \draw[mvD] (5.5,6.5) -- (6.5,6.5);
+        \node[mvn,text=zibblue] at (5.5,7.5) {4};
+      }
+      \gamecap{4}{A defender answers in the same way and captures the attacker.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<4->
+      \posboard{0/3,0/4,0/5,0/6,1/0,1/5,3/10,4/0,4/7,4/10,5/0,5/1,5/9,5/10,6/0,6/10,9/0,9/5,9/10,10/3,10/4,10/5,10/6}%
+               {3/5,4/4,4/5,4/6,5/3,5/4,6/4,6/5,6/6,6/8,7/5}{0}{10}{}{%
+        \pbfrom{7}{10}
+        \draw[mvA] (7.5,10.5) -- node[mvn,below]{5} (9.5,10.5);
+        \pbfrom{3}{0}
+        \draw[mvA] (3.5,0.5) -- node[mvn,above]{7} (1.5,0.5);
+        \pbfrom{7}{0}
+        \draw[mvA] (7.5,0.5) -- node[mvn,above]{9} (9.5,0.5);
+        \pbfrom[zibblue]{5}{5}
+        \pbfrom[zibblue]{5}{8}
+        \pbfrom[zibblue]{0}{8}
+        \draw[mvD] (5.5,5.5) -- node[mvn,right,pos=.6]{6} (5.5,8.5);
+        \draw[mvD] (5.5,8.5) -- node[mvn,above]{8} (0.5,8.5);
+        \draw[mvD] (0.5,8.5) -- node[mvn,right,pos=.45]{10} (0.5,10.5);
+      }
+      \gamecap{5--10}{The king walks to the open corner. The defender wins.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================================
+\section[AlphaZero, MuZero]{AlphaZero and MuZero}
+% ============================================================================
+
+\begin{frame}{Why learn a policy?}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.56\textwidth}
+      \begin{itemize}
+        \item A game tree grows exponentially with its depth.
+              No search can visit all of it.
+        \item A \alert{policy} gives every move in a position a probability.
+              It tells the search where to look.
+        \item A \alert{value} predicts the outcome from a position.
+              It tells the search where to stop.
+      \end{itemize}
+      \vspace{.8em}
+      \alert{Policy learning: the policy comes from data, not from a human expert.}
+    \end{column}
+    \begin{column}{.40\textwidth}
+      \centering
+      \begin{tikzpicture}[x=1cm,y=1cm]
+        \node[mzstate] (r) at (0,0) {};
+        \node[mzlabel,anchor=east] at (-.6,0) {position};
+        \foreach \i/\x/\w/\p in {1/-2.2/0.4/.05,2/-1.1/2.6/.55,3/0/0.6/.10,4/1.1/1.5/.25,5/2.2/0.4/.05} {
+          \node[circle,draw=mzPiece!60,fill=white,minimum size=1.3em,inner sep=0pt] (c\i) at (\x,-1.9) {};
+          \draw[zibblue,line width=\w pt] (r) -- (c\i);
+          \node[mzlabel] at (\x,-2.42) {\p};
+        }
+        \node[mzlabel,anchor=west] at (1.45,-0.75) {policy};
+        \node[circle,draw=mzPiece!60,fill=white,minimum size=1.3em,inner sep=0pt] (g1) at (-1.7,-3.9) {};
+        \node[circle,draw=zibblue,fill=mzTint,line width=.8pt,minimum size=1.3em,inner sep=0pt] (g2) at (-0.5,-3.9) {};
+        \draw[zibblue,line width=.5pt] (c2) ++(0,-.75) coordinate (c2b) (c2b) -- (g1);
+        \draw[zibblue,line width=2pt] (c2b) -- (g2);
+        \node[mzlabel,anchor=west] at (-0.2,-3.9) {stop here, use the value};
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Monte Carlo tree search (MCTS) in four steps}
+  % The four steps appear one after the other, then the two remarks.
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<1->
+      \mctsstage{1}
+      \stepcap{1\enspace Selection}{Walk down the tree along the most promising moves.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<2->
+      \mctsstage{2}
+      \stepcap{2\enspace Expansion}{Add one new position to the tree.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<3->
+      \mctsstage{3}
+      \stepcap{3\enspace Rollout}{Play a random game from there to the end.}
+    \end{column}
+    \begin{column}{.2425\textwidth}
+      \centering
+      \onslide<4->
+      \mctsstage{4}
+      \stepcap{4\enspace Backpropagation}{Report the result back up the path.}
+    \end{column}
+  \end{columns}
+  \vspace{.7em}
+  \onslide<5->
+  \begin{itemize}
+    \item One pass through the four steps is one \alert{simulation}.
+          The most visited move is played.
+    \item AlphaZero: the policy guides step 1, the value replaces the rollout of step 3.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{AlphaZero: search as the teacher}
+  \centering
+  \begin{tikzpicture}
+    % The search is not a stage of its own: it runs inside every self-play game,
+    % once for every move. Self-play is a stream of many games played with the
+    % latest network (Silver et al. 2017: 44 million chess games for 700,000
+    % training steps), hence the stack of cards.
+    \node[mzbox] (mcts) {Tree search (MCTS)\\picks every move};
+    \node[fit=(mcts),inner xsep=1.3em,inner ysep=.8em] (game) {};
+    \begin{scope}[on background layer]
+      \foreach \o in {6,3,0} {
+        \draw[draw=mzPiece!55,fill=white,rounded corners=4pt,line width=.6pt]
+          ([xshift=\o pt,yshift=-\o pt]game.south west) rectangle ([xshift=\o pt,yshift=-\o pt]game.north east);
+      }
+    \end{scope}
+    \node[font=\scriptsize\bfseries,text=mzInk,fill=white,inner xsep=.4em,inner ysep=0pt,
+          anchor=west] at ([xshift=.8em]game.north west) {Self-play: many games};
+    \node[mzbox,left=4.6em of game] (net) {Network\\policy, value};
+    \node[mzbox,right=6.6em of game] (train) {Training\\of the network};
+    \draw[mzarrow] (net) -- node[mzlabel,above] {guides} (mcts);
+    \draw[mzarrow] ([xshift=6pt]game.east) -- node[mzlabel,above] {search results} node[mzlabel,below] {who won} (train);
+    \draw[mzarrow,rounded corners=4pt] (train.south) -- ++(0,-1.05) -| node[mzlabel,pos=.25,above] {latest network} (net.south);
+  \end{tikzpicture}
+  \par\vspace{.4em}
+  \raggedright
+  \begin{itemize}
+    \item \alert{Search:} it tries moves with the \textbf{rules engine} and judges the positions it reaches with the value.
+          That turns a value into a policy \muted{(policy improvement)}.
+    \item \alert{Self-play:} many games with the latest network; the search picks every move.
+    \item \alert{Training:} the policy learns to copy the search; the value learns to predict who won \muted{(policy evaluation)}.
+    \item A better network makes a better search, and the loop repeats \muted{(policy iteration)}.
+  \end{itemize}
+  \vspace{.6em}
+  \alert{The number of simulations per move is the main cost knob.}
+  \muted{The papers use 800.}
+\end{frame}
+
+\begin{frame}{MuZero replaces the rules by a learned model}
+  \centering
+  \begin{tikzpicture}[x=1cm,y=1cm,
+      real/.style={draw=mzPiece!70,fill=mzRail!70,rounded corners=2pt,line width=.6pt,
+                   minimum width=1.45cm,minimum height=.8cm,align=center,font=\scriptsize,inner sep=2pt},
+      hidden/.style={draw=zibblue,fill=mzTint,rounded corners=.38cm,line width=.7pt,
+                     minimum width=1.45cm,minimum height=.8cm,align=center,font=\scriptsize,inner sep=2pt},
+      pv/.style={draw=zibblue!55,fill=mzTint,rounded corners=1.5pt,line width=.4pt,
+                 font=\scriptsize,text=zibblue,inner xsep=3pt,inner ysep=1.5pt,anchor=south,yshift=1.5pt},
+      byrules/.style={->,line width=.7pt,draw=mzPiece},
+      bynet/.style={->,line width=.9pt,draw=zibblue},
+      onrules/.style={font=\scriptsize,text=mzPiece},
+      onnet/.style={font=\scriptsize,text=zibblue},
+      rowname/.style={anchor=base west,font=\small\bfseries,text=zibblue,inner sep=0pt},
+      rowtext/.style={anchor=base west,font=\footnotesize,text=mzMuted,inner sep=0pt}]
+    % ------------------------------------------------------------ AlphaZero
+    \node[rowname] (az) at (-.72,1.12) {AlphaZero};
+    \node[rowtext] at ([xshift=.6em]az.base east) {the search runs on the real game};
+    \foreach \k in {0,1,2,3} {
+      \node[real] (a\k) at (3.6*\k,0) {real\\position};
+      \node[pv] at (a\k.north) {policy, value};
+    }
+    \foreach \k/\l in {0/1,1/2,2/3} {
+      \draw[byrules] (a\k) -- node[onrules,above] {rules engine} node[mzlabel,below] {move} (a\l);
+    }
+    \node[font=\small] (adots) at (12.5,0) {$\cdots$};
+    \draw[byrules] (a3) -- (adots);
+    % legend
+    \fill[mzRail!70,draw=mzPiece!70,line width=.4pt] (8.55,1.1) rectangle ++(.3,.2);
+    \node[mzlabel,anchor=west] at (8.9,1.2) {the real game};
+    \fill[mzTint,draw=zibblue,line width=.4pt] (10.85,1.1) rectangle ++(.3,.2);
+    \node[mzlabel,anchor=west] at (11.2,1.2) {a network};
+    % --------------------------------------------------------------- MuZero
+    \begin{scope}[yshift=-2.25cm]
+      \node[rowname] (mz) at (-.72,1.12) {MuZero};
+      \node[rowtext] at ([xshift=.6em]mz.base east) {the search runs on a model that it has to learn as well};
+      \node[real] (m0) at (0,0) {real\\position};
+      \foreach \k in {1,2,3} {
+        \node[hidden] (m\k) at (3.6*\k,0) {hidden\\state};
+        \node[pv] at (m\k.north) {policy, value};
+      }
+      \draw[bynet] (m0) -- node[onnet,above] {representation} (m1);
+      \foreach \k/\l in {1/2,2/3} {
+        \draw[bynet] (m\k) -- node[onnet,above] {dynamics} node[mzlabel,below] {move} (m\l);
+      }
+      \node[font=\small] (mdots) at (12.5,0) {$\cdots$};
+      \draw[bynet] (m3) -- (mdots);
+    \end{scope}
+  \end{tikzpicture}
+  \par\vspace{.5em}
+  \raggedright
+  \begin{itemize}
+    \item The training loop is the same.
+          Only the model inside the search differs.
+    \item AlphaZero calls the rules engine in every simulation of the search.
+    \item MuZero calls it \alert{once per move of the game}, to play the move the search has chosen.
+          Its search sees only network output.
+  \end{itemize}
+\end{frame}
+
+% ============================================================================
+\section{The experiment}
+% ============================================================================
+
+\begin{frame}{The promise}
+  \kicker{What the paper says}\par
+  \vspace{.3em}
+  \begin{itemize}
+    \item MuZero reaches superhuman strength in Go, chess, shogi and Atari.
+    \item It is never told the rules of any of these games.
+    \item There is an open implementation, \texttt{muzero-general}.
+          Its documentation says that a new game needs one additional file.
+          \muted{For AlphaZero I found none that worked.}
+  \end{itemize}
+  \vspace{.7em}
+  \kicker{What I planned}\par
+  \vspace{.7em}
+  \centering
+  \begin{tikzpicture}[node distance=1.5em]
+    \node[mzbox] (eng) {Fast Rust engine\\for Hnefatafl};
+    \node[mzbox,right=of eng] (file) {Write the\\game file};
+    \node[mzbox,right=of file] (train) {Start\\training};
+    \node[mzbox,right=of train,draw=mzWarn,fill=mzWarn!8] (bot) {Strong bot\\\warn{?}};
+    \draw[mzarrow] (eng) -- (file);
+    \draw[mzarrow] (file) -- (train);
+    \draw[mzarrow] (train) -- (bot);
+  \end{tikzpicture}
+  \par\vspace{.9em}
+  \alert{This talk: why that did not work, and what worked instead.}
+\end{frame}
+
+\begin{frame}{Everything was ready}
+  % A joke in three beats: the checklist, then the result (red, on a click),
+  % then the bonus and the conclusion (red, on a second click).
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.58\textwidth}
+      \begin{itemize}
+        \setlength{\itemsep}{.4em}
+        \item[\tick] Framework: \texttt{muzero-general}.
+              A new game is one file with a configuration and a \texttt{Game} class.
+        \item[\tick] Game logic: my Rust bitboard engine, written without any LLM.
+        \item[\tick] Configuration: 59 parameters, copied from the shipped Gomoku example (same board size).
+        \item[\tick] Hardware: four V100 GPUs.
+        \item[\tick] Patience: four hours.
+      \end{itemize}
+    \end{column}
+    \begin{column}{.38\textwidth}
+      \centering
+      \onslide<2->\relax  % \relax: the group below is not an argument of \onslide
+      {\fontsize{72}{74}\selectfont\bfseries\color{mzWarn}0\par}
+      \vspace{.5em}
+      {\large training steps\par}
+      \vspace{.15em}
+      {\large\muted{of 10{,}000}\par}
+      \onslide<3->
+      \vspace{1em}
+      {\small Bonus: the shipped Gomoku example crashed as well.\par}
+    \end{column}
+  \end{columns}
+  \vspace{.9em}
+  \onslide<3->
+  \alert{Plugging in the game was not enough.}\par
+  \vspace{.4em}
+  \onslide<2->
+  \muted{\footnotesize These tests used the code of 2022.
+  The repository has a batched search since November 2026. I have not repeated the experiment with it.}
+\end{frame}
+
+\begin{frame}{What the paper paid for it}
+  % The paper's numbers first; my own row (red) appears on a click.
+  \kicker{MuZero on board games}\enspace\muted{\small from the methods section, not from the abstract}\par
+  \vspace{.7em}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.24\textwidth}
+      \stattile{1{,}000}{TPUs for self-play}
+    \end{column}
+    \begin{column}{.24\textwidth}
+      \stattile{16}{TPUs for training}
+    \end{column}
+    \begin{column}{.24\textwidth}
+      \stattile{800}{simulations per move}
+    \end{column}
+    \begin{column}{.24\textwidth}
+      \stattile{1 M}{training steps}
+    \end{column}
+  \end{columns}
+  \vspace{.8em}
+  \muted{\small AlphaZero before it: 5{,}000 TPUs (first generation) for self-play, 64 for training, 44 million games of chess.}\par
+  \vspace{1.1em}
+  \onslide<2->\relax  % \relax: the group below is not an argument of \onslide
+  {\small\bfseries\color{mzWarn}My run}\par
+  \vspace{.7em}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.4933\textwidth}
+      \stattile[mzWarn]{4}{V100 GPUs, for everything}
+    \end{column}
+    \begin{column}{.24\textwidth}
+      \stattile[mzWarn]{400}{simulations per move}
+    \end{column}
+    \begin{column}{.24\textwidth}
+      \stattile[mzWarn]{0}{training steps}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================================
+\section{Why plugging in fails}
+% ============================================================================
+
+\begin{frame}{I optimised the wrong part}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.3\textwidth}
+      \centering
+      \kicker{What I optimised}\par
+      \vspace{.5em}
+      \stattile{1}{call to my Rust engine\\per move\footnotemark[1]}
+    \end{column}
+    \begin{column}{.64\textwidth}
+      \centering
+      {\small\bfseries\color{mzWarn}What was slow}\par
+      \vspace{.5em}
+      \begin{minipage}[t]{.47\linewidth}
+        \stattile[mzWarn]{400}{network calls per move,\\one position at a time\footnotemark[1]}
+      \end{minipage}\hfill
+      \begin{minipage}[t]{.47\linewidth}
+        \stattile[mzWarn]{968{,}000}{tree nodes per move,\\built in Python\footnotemark[2]}
+      \end{minipage}
+    \end{column}
+  \end{columns}
+  \vspace{1em}
+  \begin{itemize}
+    \item Training needs a finished game. One game creates hundreds of millions of nodes.\footnotemark[3]
+  \end{itemize}
+  \vspace{.2em}
+  \vspace{.6em}
+  \talkquote{[...]; premature optimization is the root of all evil (or at least most of it) in programming.}{Donald Knuth, 1974}
+  % where the numbers come from
+  \footnotetext[1]{\texttt{muzero-general}: \texttt{num\_simulations = 400} in the shipped Gomoku configuration;
+    one network call per simulation, one call of the game per move.}
+  \footnotetext[2]{400 simulations $\times$ 2{,}420 actions (121 squares $\times$ 20 targets):
+    every simulation creates a child node for every action.}
+  \footnotetext[3]{About 540 moves $\times$ 968{,}000 nodes $\approx$ 523 million.
+    540 moves is the average length of a random game with a cap of 900 moves.}
+\end{frame}
+
+\begin{frame}{No signal at the start}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.48\textwidth}
+      \centering
+      \begin{tikzpicture}[x=.0043cm,y=.66cm]
+        % cap / attacker wins / draws / defender wins / average moves
+        \foreach \cap/\a/\d/\avg [count=\i] in {100/2/988/100,300/20/795/280,500/20/525/410,700/37/271/480,900/32/153/540} {
+          \fill[mzPiece] (0,\i-.32) rectangle (\a,\i+.32);
+          \fill[mzRail] (\a,\i-.32) rectangle ({\a+\d},\i+.32);
+          \fill[zibblue] ({\a+\d},\i-.32) rectangle (1000,\i+.32);
+          \node[mzlabel,anchor=east] at (-25,\i) {\cap};
+          \node[mzlabel,anchor=west] at (1025,\i) {\avg};
+        }
+        \node[mzlabel,anchor=south east,align=right] at (-25,5.5) {move\\cap};
+        \node[mzlabel,anchor=south west,align=left] at (1025,5.5) {average\\moves};
+        \draw[mzPiece!60,line width=.4pt] (0,.45) -- (1000,.45);
+        \foreach \t in {0,500,1000} {
+          \draw[mzPiece!60,line width=.4pt] (\t,.45) -- (\t,.33);
+          \node[mzlabel,anchor=north] at (\t,.33) {\t};
+        }
+        \node[mzlabel] at (500,-.55) {random games};
+        % legend
+        \fill[mzPiece] (-110,-1.5) rectangle (-65,-1.25);
+        \node[mzlabel,anchor=west] at (-60,-1.38) {attacker wins};
+        \fill[mzRail] (440,-1.5) rectangle (485,-1.25);
+        \node[mzlabel,anchor=west] at (490,-1.38) {draw};
+        \fill[zibblue] (700,-1.5) rectangle (745,-1.25);
+        \node[mzlabel,anchor=west] at (750,-1.38) {defender wins};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{.48\textwidth}
+      \begin{itemize}
+        \item An untrained network plays almost at random.
+        \item Cap of 100 moves: about 99\,\% of random games are draws.
+              There is nothing to learn from them.
+        \item Cap of 900 moves: the defender wins about 80\,\% of the games, but a game takes about 540 moves.
+        \item The only reward comes at the very end, and one network has to learn two unequal sides.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================================
+\section{What worked instead}
+% ============================================================================
+
+\begin{frame}{Back to classical search}
+  \talkquote{No one cares how long it took, we just want to see the results.}{Thorsten}
+  \vspace{.7em}
+  \begin{itemize}
+    \item AlphaZero was still out: no working open-source implementation.
+    \item So I wrote the search myself, in Rust and on top of the bitboard engine:
+          Monte Carlo tree search and alpha-beta pruning.
+  \end{itemize}
+  \vspace{.3em}
+  \kicker{Three ways to evaluate a position}\par
+  \vspace{-.2em}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.31\textwidth}
+      \begin{block}{Random rollout}
+        Play random moves until the game ends.
+        Very unreliable, especially in a game that is not balanced.
+      \end{block}
+    \end{column}
+    \begin{column}{.31\textwidth}
+      \begin{block}{Hand-written}
+        Corners, open lines for the king, material.
+        How to weigh them is an open question.
+      \end{block}
+    \end{column}
+    \begin{column}{.31\textwidth}
+      \begin{block}{Small network}
+        NNUE type, 484 one-hot inputs.
+        A move changes only a few inputs, so the update is cheap.
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{The hand-written evaluation won}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.55\textwidth}
+      \centering
+      \begin{tikzpicture}[x=.35cm,y=.62cm]
+        % evaluation of the attacker / of the defender / attacker wins / draws, of 10 games
+        \foreach \atk/\dfd/\wa/\dr [count=\i] in {
+            hand-written/hand-written/0/1,
+            network/hand-written/0/0,
+            hand-written/network/2/8,
+            random/hand-written/0/0,
+            hand-written/random/10/0} {
+          \pgfmathtruncatemacro{\nd}{\wa+\dr}
+          \ifnum\wa>0  \fill[mzPiece] (0,\i-.3) rectangle (\wa,\i+.3);\fi
+          \ifnum\dr>0  \fill[mzRail] (\wa,\i-.3) rectangle (\nd,\i+.3);\fi
+          \ifnum\nd<10 \fill[zibblue] (\nd,\i-.3) rectangle (10,\i+.3);\fi
+          \node[font=\footnotesize,anchor=east] at (-.5,\i) {\atk};
+          \node[font=\footnotesize,anchor=west] at (10.5,\i) {\dfd};
+        }
+        \node[mzlabel,anchor=south east] at (-.5,5.5) {attacker};
+        \node[mzlabel,anchor=south west] at (10.5,5.5) {defender};
+        \draw[mzPiece!60,line width=.4pt] (0,.45) -- (10,.45);
+        \foreach \t in {0,5,10} {
+          \draw[mzPiece!60,line width=.4pt] (\t,.45) -- (\t,.33);
+          \node[mzlabel,anchor=north] at (\t,.33) {\t};
+        }
+        \node[mzlabel] at (5,-.6) {games};
+        % legend
+        \fill[mzPiece] (-3.5,-1.65) rectangle (-2.25,-1.4);
+        \node[mzlabel,anchor=west] at (-2.1,-1.53) {attacker wins};
+        \fill[mzRail] (3.9,-1.65) rectangle (5.15,-1.4);
+        \node[mzlabel,anchor=west] at (5.3,-1.53) {draw};
+        \fill[zibblue] (8.1,-1.65) rectangle (9.35,-1.4);
+        \node[mzlabel,anchor=west] at (9.5,-1.53) {defender wins};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{.42\textwidth}
+      \begin{itemize}
+        \item Alpha-beta search, ten games for every pairing.
+        \item The hand-written evaluation never lost, neither to random rollouts nor to my network.
+        \item Same evaluation on both sides: the defender wins nine of ten games.
+      \end{itemize}
+      \vspace{.6em}
+      \alert{The rules and a few hand-written features gave a bot that plays.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{The attacker's diamond}
+  % Position from the original talk (Hnefatafl.pdf, slide 37, "Alpha-Beta
+  % Pruning - Remark"), read off the picture.
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.46\textwidth}
+      \centering
+      \posboard[0.5]{0/2,0/8,1/1,1/9,2/0,2/5,2/10,3/4,3/6,4/3,4/7,5/2,5/8,6/3,6/7,7/4,7/6,8/0,8/5,8/10,9/1,9/9,10/2,10/8}{9/6}{5}{5}{}{}
+    \end{column}
+    \begin{column}{.5\textwidth}
+      \begin{itemize}
+        \setlength{\itemsep}{.5em}
+        \item A position from alpha-beta against itself.
+        \item All 24 attackers are left, and one defender.
+        \item Twelve attackers form a diamond around the king.
+              Three more seal each corner.
+        \item Rook moves cannot cross a diagonal line:
+              the king can never get out.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Lessons}
+  \begin{enumerate}
+    \item ``Needs no rules'' does not mean ``needs no work''.
+          Generality is paid for in compute.
+    \item Read the hardware paragraph of a paper before you plan with its method.
+    \item Count the work per game before you start a run.
+    \item Find the bottleneck before you optimise.
+          Here it was the search, not the engine.
+    \item Make the shipped example work, then change one thing at a time.
+    \item Build a simple baseline first.
+          A hand-written evaluation beat my own network.
+    \item If you know the rules, use them.
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}
+  % Drawing: Rasmus Holbroe, Jan. 2016 (also on the title and closing slides
+  % of the original talk). File: figures/hnefatafl-players.png
+  \centering
+  \includegraphics[height=4.3cm]{figures/hnefatafl-players}\par
+  \vspace{.3em}
+  \closingband{The game file was the easy part.}
+  \vspace{-.2em}
+  \hfill{\tiny\color{mzMuted}Artist: Copyright \textcopyright\ Rasmus Holbroe (Jan.\ 2016).}
+\end{frame}
+
+% ============================================================================
+\appendix   % frames from here on do not count towards the total / progress bar
+\section*{Backup}
+
+\begin{frame}{Backup: AlphaZero or MuZero?}
+  \centering
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+     & \textbf{AlphaZero} & \textbf{MuZero} \\
+    \midrule
+    Search runs on       & real game states          & learned hidden states \\
+    Next state           & rules engine              & learned dynamics network \\
+    Legal moves          & masked at every node      & masked at the root only \\
+    End of the game      & detected by the rules     & not detected \\
+    Networks             & one                       & three \\
+    Open implementation  & \alert{none that worked}  & \texttt{muzero-general} \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{.9em}
+  \raggedright
+  \alert{For a game with known rules and a fast engine, AlphaZero is the natural choice.}
+  I only did not use it because I found no working open-source implementation.
+\end{frame}
+
+\begin{frame}{Backup: the setup in detail}
+  \begin{itemize}
+    \item Framework: \texttt{muzero-general} by Duvaud and Hainaut.
+          It is written in Python with PyTorch and Ray, and it is meant for teaching.
+    \item A new game is one file with a configuration and a \texttt{Game} class.
+          The class offers \texttt{reset}, \texttt{step} and \texttt{legal\_actions}.
+    \item Game logic: my Rust bitboard engine, called from Python through PyO3.
+          A position is three 128-bit integers, a move is a bit mask.
+    \item Configuration: 59 parameters.
+          I copied them from the shipped Gomoku example, because that board is also $11 \times 11$.
+    \item The Rust engine through PyO3 was not fast enough, and neither was the engine behind an API.
+          \muted{The API is still handy for bot tournaments.}
+  \end{itemize}
+  \vspace{.6em}
+  \badge{code state of 2022}\hspace{.4em}
+  \badge{Gomoku configuration as template}\hspace{.4em}
+  \badge{Rust engine through PyO3}\hspace{.4em}
+  \badge{four V100 GPUs}
+\end{frame}
+
+\begin{frame}{Backup: the count for one game}
+  \kicker{Work for one self-play game}\par
+  \vspace{.5em}
+  \centering
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+     & \textbf{Gomoku, as shipped} & \textbf{Hnefatafl, plugged in} \\
+    \midrule
+    Actions in the action space   & 121            & 2{,}420 \\
+    Moves per game                & at most 121    & about 540 in random play \\
+    Network calls (400 per move)  & 48{,}400       & 216{,}000 \\
+    Tree nodes created            & 5.9 million    & \warn{523 million} \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{.5em}
+  \raggedright
+  \begin{itemize}
+    \item A move is a pair of squares, $121 \times 20 = 2{,}420$, and every simulation creates a node for each action.
+    \item The tree search is plain Python and evaluates one position per network call.
+    \item Training starts only after the first finished game.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: a problem we do not have}
+  \begin{itemize}
+    \item Inside the tree, MuZero masks nothing.
+          Of 2{,}420 actions, 116 are legal in the opening position.
+          The network has to learn which ones.
+    \item Inside the tree, MuZero does not know when the game is over.
+          The network has to learn that too.
+    \item AlphaZero gets both from the rules engine for free.
+  \end{itemize}
+  \vspace{.9em}
+  \begin{block}{The mismatch}
+    MuZero is built for the case in which the rules are unknown or expensive to simulate.
+    We know the rules, and we have a fast engine for them.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Backup: 59 knobs and no run to tune them with}
+  \begin{itemize}
+    \item The parameters are tuned per game.
+          A board of the same size is not a problem of the same size.
+    \item One example: in training, the learned model is played forward for several moves.
+          The Gomoku configuration uses 121 moves, the paper uses 5.
+          With a batch of 512 this means about 62{,}000 model steps per gradient step.
+    \item The move cap, the number of simulations, the exploration noise and the network size all depend on the game.
+    \item Tuning means many complete runs.
+          We could not finish one.
+  \end{itemize}
+  \vspace{.8em}
+  \alert{A general algorithm still needs a specific configuration.}
+\end{frame}
+
+\begin{frame}{Backup: three ways forward}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.31\textwidth}
+      \begin{block}{More compute}
+        \begin{itemize}
+          \item Batch the network calls on a GPU.
+          \item Play many games in parallel.
+          \item Move the tree search out of Python.
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{.31\textwidth}
+      \begin{block}{A cheaper algorithm}
+        \begin{itemize}
+          \item Gumbel MuZero works with very few simulations.
+          \item EfficientZero learns more from every game.
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{.31\textwidth}
+      \begin{block}{An easier problem}
+        \begin{itemize}
+          \item Use the rules: AlphaZero.
+          \item Start on a $7 \times 7$ board.
+          \item Get a shipped example to run first.
+        \end{itemize}
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{.8em}
+  \alert{None of these is plug and play.}
+\end{frame}
+
+\begin{frame}{Backup: the frameworks moved on}
+  \kicker{Please read my numbers as a snapshot}\par
+  \vspace{.4em}
+  \begin{itemize}
+    \item My tests used the \texttt{muzero-general} code of 2022.
+          The repository was silent from mid 2022 until October 2026.
+    \item Since then it has new training recipes and, since November 2026, a batched search.
+          I have not repeated the experiment with it.
+    \item Other toolkits exist by now.
+    \begin{itemize}
+      \item LightZero: many MuZero variants, tree search partly in C++.
+      \item MiniZero: AlphaZero, MuZero and their Gumbel variants.
+    \end{itemize}
+  \end{itemize}
+  \vspace{.7em}
+  \alert{The wall-clock numbers may be outdated.
+  The counting argument is not.}
+\end{frame}
+
+\begin{frame}{Backup: all match results}
+  \footnotesize\setlength{\tabcolsep}{5pt}
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.5\textwidth}
+      \centering
+      \begin{tabular}[t]{@{}llrrrr@{}}
+        \toprule
+        Attacker & Defender & A & draw & D & moves \\
+        \midrule
+        \multicolumn{6}{@{}l}{\textbf{Monte Carlo tree search}} \\
+        RR & RR & 3  & 1 & 6  & 510 \\
+        RR & HE & 0  & 0 & 10 & 15  \\
+        HE & HE & 1  & 1 & 8  & 125 \\
+        HE & RR & 10 & 0 & 0  & 95  \\
+        \midrule
+        \multicolumn{6}{@{}l}{\textbf{MCTS against alpha-beta (AB)}} \\
+        MCTS, HE & AB       & 0 & 0 & 10 & 30  \\
+        AB       & MCTS, HE & 0 & 1 & 9  & 125 \\
+        MCTS, RR & AB       & 0 & 0 & 10 & 15  \\
+        AB       & MCTS, RR & 6 & 2 & 2  & 245 \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+    \begin{column}{.46\textwidth}
+      \centering
+      \begin{tabular}[t]{@{}llrrrr@{}}
+        \toprule
+        Attacker & Defender & A & draw & D & moves \\
+        \midrule
+        \multicolumn{6}{@{}l}{\textbf{Alpha-beta}} \\
+        NN & HE & 0  & 0 & 10 & 15  \\
+        HE & NN & 2  & 8 & 0  & 870 \\
+        HE & HE & 0  & 1 & 9  & 125 \\
+        HE & RR & 10 & 0 & 0  & 60  \\
+        RR & HE & 0  & 0 & 10 & 15  \\
+        \bottomrule
+      \end{tabular}
+      \par\vspace{1em}
+      \raggedright\color{mzMuted}
+      Ten games per pairing. A, D: wins of the attacker and of the defender.
+      Moves: average per game, read off the plots.\par
+      \vspace{.4em}
+      RR random rollout, HE hand-written evaluation, NN network.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Backup: the two evaluations in detail}
+  \small
+  \begin{columns}[t,onlytextwidth]
+    \begin{column}{.48\textwidth}
+      \begin{block}{Hand-written evaluation}
+        \begin{itemize}
+          \item a won position
+          \item defended corners
+          \item closed or open centre around the king
+          \item open rows and columns for the defender
+          \item material advantage
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{.48\textwidth}
+      \begin{block}{Small network, NNUE type}
+        \begin{itemize}
+          \item 484 one-hot inputs, two hidden layers of 968 neurons, one output
+          \item efficiently updatable: consecutive positions differ in only a few inputs
+          \item evaluates positions in the search, like the value of AlphaZero
+        \end{itemize}
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{.8em}
+  \textbf{Outlook.}
+  Tune the weights of the hand-written evaluation with a genetic algorithm.
+  Try other network architectures, a smaller board, and other sets of rules.
+\end{frame}
+
+\begin{frame}{Backup: magic bitboards}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{.56\textwidth}
+      \begin{itemize}
+        \item A piece moves along its row and column until another piece blocks it.
+        \item Magic bitboards: multiply the pattern of blocking pieces by a magic number and keep the top bits.
+              They are the index into a table of move sets.
+        \item The magic numbers are drawn at random and tested.
+        \item Problem: 20 squares in a row and a column give $2^{20}$ blocking patterns.
+              I found \alert{no magic number with fewer than 23 index bits}.
+      \end{itemize}
+    \end{column}
+    \begin{column}{.4\textwidth}
+      \centering
+      \begin{tikzpicture}[x=.4cm,y=.4cm]
+        \fill[mzPiece!70] (-0.22,-0.22) rectangle (11.22,11.22);
+        \fill[white] (0,0) rectangle (11,11);
+        \fill[zibblue!12] (0,6) rectangle (11,7);
+        \fill[zibblue!12] (4,0) rectangle (5,11);
+        \foreach \x/\y in {2/6,3/6,5/6,6/6,7/6,8/6,4/7,4/5,4/4,4/3,4/2} {
+          \fill[zibblue!45] (\x,\y) rectangle ++(1,1);
+        }
+        \foreach \i in {0,...,11} {
+          \draw[mzPiece!45,line width=.3pt] (\i,0) -- (\i,11);
+          \draw[mzPiece!45,line width=.3pt] (0,\i) -- (11,\i);
+        }
+        \foreach \x/\y in {4/9,4/8,1/6,9/6,4/1} {
+          \fill[mzPiece] ({\x+.5},{\y+.5}) circle (.36);
+        }
+        \filldraw[fill=white,draw=mzPiece,line width=.55pt] (4.5,6.5) circle (.34);
+      \end{tikzpicture}\\[3pt]
+      {\scriptsize\color{mzMuted} light: row and column \quad dark: possible moves}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\section*{References}
+
+\begin{frame}[allowframebreaks]{References}
+  \fontsize{7}{8.6}\selectfont
+  \begin{thebibliography}{}
+    \bibitem[Schrittwieser 2020]{schrittwieser20}
+      J.~Schrittwieser et al.
+      \newblock Mastering Atari, Go, chess and shogi by planning with a learned model.
+      \newblock \emph{Nature} 588:604--609, 2020. doi:\,10.1038/s41586-020-03051-4.
+    \bibitem[Silver 2017]{silver17}
+      D.~Silver et al.
+      \newblock Mastering chess and shogi by self-play with a general reinforcement learning algorithm.
+      \newblock arXiv:\,1712.01815, 2017.
+      Published as: A general reinforcement learning algorithm that masters chess, shogi, and Go through self-play.
+      \emph{Science} 362(6419):1140--1144, 2018. doi:\,10.1126/science.aar6404.
+    \bibitem[Duvaud 2019]{muzerogeneral}
+      W.~Duvaud, A.~Hainaut.
+      \newblock MuZero General: open reimplementation of MuZero.
+      \newblock \url{https://github.com/werner-duvaud/muzero-general}, 2019. Code of 2022 used.
+    \bibitem[Danihelka 2022]{danihelka22}
+      I.~Danihelka, A.~Guez, J.~Schrittwieser, D.~Silver.
+      \newblock Policy improvement by planning with Gumbel.
+      \newblock \emph{ICLR}, 2022.
+    \bibitem[Ye 2021]{ye21}
+      W.~Ye et al.
+      \newblock Mastering Atari games with limited data.
+      \newblock \emph{NeurIPS}, 2021.
+    \bibitem[Niu 2023]{niu23}
+      Y.~Niu et al.
+      \newblock LightZero: a unified benchmark for Monte Carlo tree search in general sequential decision scenarios.
+      \newblock \emph{NeurIPS}, Datasets and Benchmarks Track, 2023.
+    \bibitem[Wu 2024]{wu24}
+      T.-R.~Wu et al.
+      \newblock MiniZero: comparative analysis of AlphaZero and MuZero on Go, Othello, and Atari games.
+      \newblock \emph{IEEE Trans.\ Games}, 2024. doi:\,10.1109/TG.2024.3394900. arXiv:\,2310.11305.
+  \end{thebibliography}
+\end{frame}
+
+\end{document}
